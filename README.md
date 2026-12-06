@@ -12,4 +12,5 @@ Xenium pipeline from raw data are run in order: scripts are numbered.
  `06_full_dataset_pca_umap.R` – PCA, Harmony, UMAP on the full dataset
  `11_histology_annotation_full.R` – assign lesion histology labels from annotation polygons
  This normalization was only used for clustering, PCA, UMAP. 
+ The immune neighborhood and functional state from Xenium data is here `03_immune_nbhd_models_xenium.Rmd` 
  
