@@ -1,0 +1,784 @@
+---
+title: "STIC immune neighborhoods by IFN x Metab state"
+author: "Clemens Hug"
+output:
+  html_document:
+    theme: flatly
+    toc: yes
+    toc_float: true
+    code_folding: hide
+    self_contained: true
+---
+
+```{r setup, message=FALSE}
+library(tidyverse)
+library(qs2)
+library(powerjoin)
+library(dbscan)
+library(glmmTMB)
+library(emmeans)
+library(ggbeeswarm)
+
+base_dir <- "/n/scratch/users/c/ch305/xenium-stic"
+out_dir <- file.path(base_dir, "analysis", "immune_nbhd_models")
+dir.create(out_dir, showWarnings = FALSE)
+
+seurat_object_path <- file.path(base_dir, "analysis", "full_dataset_with_histology_annotation_diet.qs2")
+
+excluded_samples <- c("STIC12", "STIC16")
+k_neighbors <- 20
+state_methods <- c("count_z_by_sample", "count_z_area_by_sample", "count_z_resid_by_sample")
+lineages <- c("CD8", "CD4", "MacDC", "NK")
+
+gene_sets <- list(
+  ifn = c(
+    "STAT1", "IRF1", "IRF2", "SOCS1", "SOCS3",
+    "ISG15", "MX1", "OAS1", "IFIT2", "IFIT3", "IFITM3", "LY6E"
+  ),
+  metab = c("ENO1", "HK2", "LDHA", "PKM", "ACACA", "ACLY", "ACSS1", "ACSS2", "FASN"),
+  act = c("GNLY", "NKG7", "GZMB", "PRF1"),
+  exh = c("CTLA4", "HAVCR2", "LAG3", "TIGIT"),
+  act_nk = c("GZMB", "GZMA", "GZMH", "PRF1", "CST7"),
+  exh_nk = "TIGIT",
+  havcr2 = "HAVCR2"
+)
+
+# Signatures in the gene-level model, per neighbor lineage
+lineage_sigs <- list(
+  CD8 = c("act", "exh"),
+  CD4 = c("act", "exh"),
+  MacDC = "havcr2",
+  NK = c("act_nk", "exh_nk")
+)
+sig_levels <- c("act", "exh", "havcr2", "act_nk", "exh_nk")
+sig_labels <- c(act = "Act", act_nk = "Act", exh = "Exh", exh_nk = "Exh", havcr2 = "TIM-3")
+
+# Lineage calls
+lineage_markers <- list(
+  T = c("CD3D", "CD3E", "CD247"),
+  CD8 = c("CD8A", "CD8B"),
+  CD4 = "CD4",
+  MacDC = c("CD68", "CD163", "CD14", "CSF1R", "C1QB", "AIF1", "CD86"),
+  Epi = c("EPCAM", "PAX8", "FOXJ1"),
+  NK = c("KLRC1", "KLRK1", "KLRD1")
+)
+background_clusters <- c("0", "1", "2", "3", "5")
+lineage_alpha <- 0.001
+```
+
+## Data
+
+```{r data}
+cache_file <- file.path(out_dir, "cells_counts.qs2")
+
+if (file.exists(cache_file)) {
+  dat <- qs_read(cache_file)
+} else {
+  obj <- qs_read(seurat_object_path)
+  meta <- obj[[]]
+  keep <- !meta$sample_id %in% excluded_samples
+  meta <- meta[keep, ]
+  counts <- SeuratObject::GetAssayData(obj, assay = "Xenium", layer = "counts")[, keep]
+  rm(obj)
+  dat <- list(
+    counts = counts,
+    cells = tibble(
+      cell = colnames(counts),
+      sample_id = as.character(meta$sample_id),
+      x = meta$x_centroid,
+      y = meta$y_centroid,
+      n_count = unname(Matrix::colSums(counts)),
+      cell_area = meta$cell_area,
+      cluster = as.character(meta$predicted.id),
+      epithelial = cluster %in% c("4", "7"),
+      stic = str_starts(replace_na(meta$histology, ""), "STIC-")
+    )
+  )
+  qs_save(dat, cache_file)
+}
+cells <- dat$cells
+counts <- dat$counts
+rm(dat)
+stopifnot(identical(colnames(counts), cells$cell))
+
+# Cells x genes count matrix
+gene_counts <- function(genes, cells) {
+  as.matrix(Matrix::t(counts[genes, cells, drop = FALSE]))
+}
+# Counts summed over genes, per cell
+gene_set_count <- function(genes, cells) {
+  Matrix::colSums(counts[genes, cells, drop = FALSE])
+}
+```
+
+## Index cell states
+
+Index cells are STIC epithelial cells. Within each sample, each signature gene
+is z-scored across index cells and the IFN and Metab scores are the mean z over
+the signature genes. Cells are split into tertiles of each score, also within
+sample.
+
+- **count_z_by_sample**: z-scores of raw counts.
+- **count_z_area_by_sample**: z-scores of counts per µm² cell area.
+- **count_z_resid_by_sample**: z-scores of analytic Poisson Pearson residuals
+  (Lause et al., Genome Biol 2021) with cell area as size factor: expected
+  count μ = area · p, with p the gene's total count over the total area of
+  the sample's index cells, residual (count − μ) / √μ, clipped to ±√n (n index
+  cells of the sample). Removes size like dividing by area, but without
+  inflating the variance of small cells.
+
+```{r index-states}
+tertile <- function(x) {
+  q <- quantile(x, c(1 / 3, 2 / 3), na.rm = TRUE)
+  factor(c("Low", "Mid", "High")[1 + (x > q[1]) + (x > q[2])], levels = c("Low", "Mid", "High"))
+}
+
+# Mean per-gene z-score; genes without counts are skipped
+mean_z <- function(genes, cells, size = 1) {
+  rowMeans(scale(gene_counts(genes, cells) / size), na.rm = TRUE)
+}
+
+# Mean per-gene z-score of analytic Poisson Pearson residuals with cell area
+# as size factor (Lause et al. 2021); genes without counts are skipped
+mean_z_resid <- function(genes, cells, area) {
+  m <- gene_counts(genes, cells)
+  p <- colSums(m) / sum(area)
+  p[p == 0] <- NA
+  mu <- outer(area, p)
+  r <- (m - mu) / sqrt(mu)
+  r <- pmin(pmax(r, -sqrt(nrow(m))), sqrt(nrow(m)))
+  rowMeans(scale(r), na.rm = TRUE)
+}
+
+index <- filter(cells, epithelial, stic)
+
+states <- index |>
+  mutate(
+    count_z_ifn = mean_z(gene_sets$ifn, cell),
+    count_z_metab = mean_z(gene_sets$metab, cell),
+    count_z_area_ifn = mean_z(gene_sets$ifn, cell, cell_area),
+    count_z_area_metab = mean_z(gene_sets$metab, cell, cell_area),
+    count_z_resid_ifn = mean_z_resid(gene_sets$ifn, cell, cell_area),
+    count_z_resid_metab = mean_z_resid(gene_sets$metab, cell, cell_area),
+    .by = sample_id
+  ) |>
+  select(index_cell = cell, sample_id, matches("^count_z")) |>
+  pivot_longer(
+    -c(index_cell, sample_id),
+    names_to = c("states", ".value"),
+    names_pattern = "(.+)_(ifn|metab)$"
+  ) |>
+  mutate(states = paste0(states, "_by_sample")) |>
+  rename(ifn_score = ifn, metab_score = metab) |>
+  mutate(
+    ifn = tertile(ifn_score),
+    metab = tertile(metab_score),
+    .by = c(states, sample_id)
+  )
+
+write_csv(states, file.path(out_dir, "index_cell_states.csv.gz"))
+
+count(states, states, ifn, metab) |>
+  pivot_wider(names_from = metab, values_from = n)
+```
+
+### Cell size
+
+Index cell scores against total transcripts and cell area, colored by
+tertile, with the median cell size per tertile. Black line: GAM smooth; rho:
+Spearman correlation.
+
+```{r size-bias, fig.width=7, fig.height=7}
+size_bias <- states |>
+  power_inner_join(
+    select(index, index_cell = cell, n_count, cell_area),
+    by = "index_cell",
+    check = check_specs(unmatched_keys_left = "warn", duplicate_keys_right = "abort")
+  ) |>
+  rename(ifn_tertile = ifn, metab_tertile = metab) |>
+  pivot_longer(
+    c(ends_with("_score"), ends_with("_tertile")),
+    names_to = c("signature", ".value"),
+    names_sep = "_",
+    names_transform = list(signature = \(x) c(ifn = "IFN", metab = "Metab")[x])
+  ) |>
+  pivot_longer(
+    c(n_count, cell_area),
+    names_to = "size_measure",
+    values_to = "size",
+    names_transform = \(x) c(n_count = "Total transcripts", cell_area = "Cell area (µm²)")[x]
+  )
+
+size_rho <- size_bias |>
+  summarize(
+    label = sprintf("rho = %.2f", cor(size, score, method = "spearman")),
+    .by = c(states, signature, size_measure)
+  )
+
+# Median cell size per tertile, stacked in the bottom right corner
+size_medians <- size_bias |>
+  summarize(size = median(size), .by = c(states, signature, size_measure, tertile)) |>
+  mutate(
+    label = sprintf("%s: %.0f", tertile, size),
+    vjust = -0.5 - 1.3 * (3 - as.integer(tertile))
+  )
+
+size_plot <- ggplot(size_bias, aes(size, score)) +
+  ggrastr::rasterise(
+    geom_point(aes(color = tertile), size = 0.3, alpha = 0.3, stroke = 0),
+    dpi = 300
+  ) +
+  geom_smooth(method = "gam", formula = y ~ s(x, bs = "cs"), color = "black", linewidth = 0.5) +
+  geom_text(
+    aes(label = label), data = size_rho,
+    x = -Inf, y = Inf, hjust = -0.1, vjust = 1.5, size = 9 / ggplot2:::.pt,
+    show.legend = FALSE
+  ) +
+  geom_text(
+    aes(label = label, color = tertile, vjust = vjust), data = size_medians,
+    x = Inf, y = -Inf, hjust = 1.1, size  = 9 / ggplot2:::.pt,
+    show.legend = FALSE
+  ) +
+  scale_x_log10() +
+  scale_color_manual(
+    values = c(Low = "#4477AA", Mid = "#BBBBBB", High = "#EE6677"),
+    guide = guide_legend(override.aes = list(size = 2, alpha = 1))
+  ) +
+  facet_grid(states + signature ~ size_measure, scales = "free") +
+  labs(x = NULL, y = "Index cell score", color = "Tertile") +
+  theme_bw(base_size = 9) +
+  theme(
+    panel.grid.minor = element_blank(),
+    strip.background = element_blank(),
+    strip.placement = "outside",
+    legend.position = "bottom"
+  )
+
+ggsave(file.path(out_dir, "index_score_vs_size.pdf"), size_plot, width = 6, height = 10)
+size_plot
+```
+
+### Size correction
+
+How signature gene counts scale with cell area: slope of a Poisson fit
+`count ~ log(area)` per gene and sample (grey, genes with at least 20
+transcripts in the sample; black: median).
+
+```{r size-slopes, fig.width=6, fig.height=3.5}
+size_slopes <- index |>
+  select(cell, sample_id, cell_area) |>
+  nest(.by = sample_id) |>
+  cross_join(
+    enframe(gene_sets[c("ifn", "metab")], "signature", "gene") |>
+      unnest(gene)
+  ) |>
+  mutate(
+    n = map2_dbl(data, gene, \(d, g) sum(gene_counts(g, d$cell))),
+    slope = map2_dbl(data, gene, \(d, g) {
+      y <- gene_counts(g, d$cell)[, 1]
+      coef(glm.fit(cbind(1, log(d$cell_area)), y, family = poisson()))[2]
+    }),
+    signature = c(ifn = "IFN", metab = "Metab")[signature]
+  ) |>
+  filter(n >= 20)
+
+size_slope_plot <- ggplot(size_slopes, aes(slope, fct_reorder(gene, slope))) +
+  geom_vline(xintercept = c(0, 1), linetype = "dashed", color = "grey60") +
+  geom_quasirandom(orientation = "y", width = 0.2, size = 0.8, color = "grey65") +
+  stat_summary(fun = median, geom = "point", size = 2) +
+  facet_grid(signature ~ ., scales = "free_y", space = "free_y") +
+  labs(x = "Size slope (log count per log area)", y = NULL) +
+  theme_bw(base_size = 9) +
+  theme(panel.grid.minor = element_blank(), strip.background = element_blank())
+
+ggsave(file.path(out_dir, "size_slopes.pdf"), size_slope_plot, width = 6, height = 3.5)
+size_slope_plot
+```
+
+Slope is pretty close to 1, but with large deviations, so we'll fix slope at 1
+like Lause et al. recommend.
+
+Mean and standard deviation of the index cell scores by cell area decile. Mean
+should be as flat as possible across deciles. The SD gives an idea of how much
+variation there is across cell sizes, ideally smaller sizes (with lower counts)
+show a bit less variation than larger sizes as not to inflate influence of
+small noisy cells.
+
+```{r size-deciles, fig.width=6, fig.height=4}
+size_deciles <- states |>
+  power_inner_join(
+    select(index, index_cell = cell, cell_area),
+    by = "index_cell",
+    check = check_specs(unmatched_keys_left = "warn", duplicate_keys_right = "abort")
+  ) |>
+  mutate(decile = ntile(cell_area, 10), .by = states) |>
+  pivot_longer(
+    c(ifn_score, metab_score),
+    names_to = "signature",
+    values_to = "score",
+    names_transform = \(x) c(ifn_score = "IFN", metab_score = "Metab")[x]
+  ) |>
+  summarize(
+    area = median(cell_area),
+    Mean = mean(score),
+    SD = sd(score),
+    .by = c(states, signature, decile)
+  ) |>
+  pivot_longer(c(Mean, SD), names_to = "stat")
+
+size_decile_plot <- ggplot(size_deciles, aes(area, value, color = states)) +
+  geom_line() +
+  geom_point(size = 1) +
+  scale_x_log10() +
+  scale_color_manual(values = c(
+    count_z_by_sample = "#BBBBBB",
+    count_z_area_by_sample = "#EE6677",
+    count_z_resid_by_sample = "#4477AA"
+  )) +
+  facet_grid(stat ~ signature, scales = "free_y", switch = "y") +
+  labs(x = "Cell area (µm², decile median)", y = NULL, color = NULL) +
+  theme_bw(base_size = 9) +
+  theme(
+    panel.grid.minor = element_blank(),
+    strip.background = element_blank(),
+    strip.placement = "outside",
+    legend.position = "bottom"
+  )
+
+ggsave(file.path(out_dir, "size_deciles.pdf"), size_decile_plot, width = 6, height = 4)
+size_decile_plot
+```
+
+## Neighborhoods and lineages
+
+Neighborhoods are the `k_neighbors` nearest cells of each index cell.
+
+Lineages are called against a per-gene background estimated in stromal
+clusters: a marker set is positive if its summed count exceeds the expected
+background (cell size x background rate) at Poisson p < `lineage_alpha`.
+T cells (T or CD8 set positive) are split into CD8 and CD4 by coreceptor
+detection; NK cells are NK-positive non-T cells. Double calls (T/MacDC,
+NK/MacDC, CD4/CD8) and cells with strong epithelial signal are not counted as
+lineage neighbors.
+
+```{r neighbors}
+neighbors <- unique(index$sample_id) |>
+  map(\(s) {
+    cand <- filter(cells, sample_id == s)
+    query <- filter(index, sample_id == s)
+    nn <- kNN(
+      as.matrix(cand[c("x", "y")]),
+      k = k_neighbors + 1,
+      query = as.matrix(query[c("x", "y")]),
+      sort = TRUE
+    )
+    tibble(
+      index_cell = rep(query$cell, each = k_neighbors + 1),
+      neighbor_cell = cand$cell[as.vector(t(nn$id))]
+    ) |>
+      filter(index_cell != neighbor_cell) |>
+      slice_head(n = k_neighbors, by = index_cell)
+  }) |>
+  list_rbind()
+```
+
+```{r lineages}
+bg_cells <- filter(cells, cluster %in% background_clusters)
+bg_rate <- Matrix::rowSums(counts[unique(unlist(lineage_markers)), bg_cells$cell]) /
+  sum(bg_cells$n_count)
+
+ev <- map(lineage_markers, \(g) {
+  s <- gene_set_count(g, cells$cell)
+  list(s = s, p = ppois(s - 1, cells$n_count * sum(bg_rate[g]), lower.tail = FALSE))
+})
+t_pos <- ev$T$p < lineage_alpha | ev$CD8$p < lineage_alpha
+macdc_pos <- ev$MacDC$p < lineage_alpha
+nk_pos <- ev$NK$p < lineage_alpha
+cd8 <- ev$CD8$s > 0
+cd4 <- ev$CD4$s > 0
+
+cells_lineage <- cells |>
+  transmute(
+    cell,
+    lineage = case_when(
+      t_pos & macdc_pos ~ "T_MacDC",
+      t_pos & cd8 & !cd4 ~ "CD8",
+      t_pos & cd4 & !cd8 ~ "CD4",
+      t_pos & cd4 & cd8 ~ "T_both",
+      t_pos ~ "T_other",
+      nk_pos & macdc_pos ~ "NK_MacDC",
+      nk_pos ~ "NK",
+      macdc_pos ~ "MacDC",
+      .default = "other"
+    ),
+    epi_signal = ev$Epi$p < 1e-6 & ev$Epi$s > 5
+  )
+
+count(cells_lineage, lineage, epi_signal) |>
+  pivot_wider(names_from = epi_signal, names_prefix = "epi_", values_from = n)
+```
+
+## Models
+
+All models have `ifn * metab` as fixed effects and are fit separately per
+state method and neighbor lineage, with random effects
+`(1 | sample_id) + (1 | sample_id:ifn:metab)`, so state effects are judged
+against their variation between samples.
+
+- **Neighbor density** (beta-binomial): `cbind(N, n − N)`, the number N of
+  lineage neighbors among all n neighbors.
+- **Gene-level** (negative binomial): one row per index cell, lineage
+  neighbor and signature gene, `count ~ signature * ifn * metab +
+  signature:gene`, so genes are not weighted by expression level. Additional
+  random effects for index cell, neighbor cell, sample:gene,
+  sample:signature:state and gene:state. Gives the state effect on each
+  signature (act, exh; TIM-3/HAVCR2 for MacDC) and their difference (act:exh
+  balance). The single-gene MacDC fit drops the terms that can't be
+  estimated.
+
+```{r model-data}
+lineage_nbrs <- neighbors |>
+  power_inner_join(
+    cells_lineage |>
+      filter(lineage %in% lineages, !epi_signal) |>
+      select(neighbor_cell = cell, lineage),
+    by = "neighbor_cell",
+    check = check_specs(duplicate_keys_right = "abort")
+  )
+
+n_nbr <- count(neighbors, index_cell, name = "n_nbr")
+
+# Number of lineage neighbors per index cell and lineage
+density_data <- lineage_nbrs |>
+  count(index_cell, lineage, name = "n_lin") |>
+  right_join(cross_join(n_nbr, tibble(lineage = lineages)), by = c("index_cell", "lineage")) |>
+  replace_na(list(n_lin = 0L)) |>
+  power_inner_join(states, by = "index_cell", check = check_specs(unmatched_keys_left = "warn"))
+
+# Counts per index cell, lineage neighbor and signature gene
+sig_genes <- lineage_sigs |>
+  enframe("lineage", "signature") |>
+  unnest(signature) |>
+  mutate(gene = gene_sets[signature]) |>
+  unnest(gene) |>
+  mutate(gene_idx = factor(row_number()), .by = c(lineage, signature))
+
+gene_data <- sig_genes |>
+  nest(.by = lineage, .key = "genes") |>
+  pmap(\(lineage, genes) {
+    nbrs <- filter(lineage_nbrs, lineage == !!lineage)
+    m <- gene_counts(unique(genes$gene), nbrs$neighbor_cell)
+    bind_cols(nbrs, as_tibble(m)) |>
+      pivot_longer(all_of(unique(genes$gene)), names_to = "gene", values_to = "count") |>
+      inner_join(genes, by = "gene")
+  }) |>
+  list_rbind() |>
+  power_inner_join(states, by = "index_cell", check = check_specs(unmatched_keys_left = "warn")) |>
+  power_inner_join(
+    select(cells, neighbor_cell = cell, neighbor_area = cell_area),
+    by = "neighbor_cell",
+    check = check_specs(unmatched_keys_left = "warn", duplicate_keys_right = "abort")
+  ) |>
+  mutate(signature = factor(signature, levels = sig_levels))
+```
+
+```{r fits}
+re <- "(1 | sample_id) + (1 | sample_id:ifn:metab)"
+
+model_formula <- function(model, d) {
+  multi_sig <- n_distinct(d$signature) > 1
+  multi_gene <- "gene" %in% names(d) && n_distinct(d$gene) > 1
+  terms <- switch(model,
+    density = c("cbind(n_lin, n_nbr - n_lin) ~ ifn * metab", re),
+    gene = c(
+      if (multi_sig) "count ~ signature * ifn * metab + signature:gene_idx"
+      else if (multi_gene) "count ~ ifn * metab + gene_idx"
+      else "count ~ ifn * metab",
+      "offset(log(neighbor_area))",
+      "(1 | index_cell)",
+      if (multi_gene) "(1 | neighbor_cell)",
+      if (multi_gene) "(1 | sample_id:gene)" else "(1 | sample_id)",
+      "(1 | sample_id:ifn:metab)",
+      if (multi_sig) "(1 | sample_id:signature:ifn:metab)",
+      if (multi_gene) "(1 | gene:ifn:metab)"
+    )
+  )
+  as.formula(paste(terms, collapse = " + "), env = globalenv())
+}
+
+model_data <- function(model, s, l) {
+  switch(model,
+    density = filter(density_data, states == s, lineage == l),
+    gene = filter(gene_data, states == s, lineage == l)
+  ) |>
+    mutate(across(where(is.character), as.factor)) |>
+    droplevels()
+}
+
+fit_model <- function(m, d) {
+  glmmTMB(
+    model_formula(m, d),
+    family = if (m == "density") betabinomial() else nbinom2(),
+    data = d,
+    control = glmmTMBControl(parallel = list(n = 5L, autopar = TRUE))
+  )
+}
+
+# Fits are cached; only missing ones are fit. Delete the cache after changing
+# a model.
+fits_file <- file.path(out_dir, "fits.qs2")
+cached <- if (file.exists(fits_file)) {
+  select(qs_read(fits_file), model, states, lineage, fit)
+} else {
+  tibble(model = character(), states = character(), lineage = character(), fit = list())
+}
+
+fits <- expand_grid(model = c("density", "gene"), states = state_methods, lineage = lineages) |>
+  mutate(data = pmap(list(model, states, lineage), model_data)) |>
+  left_join(cached, by = c("model", "states", "lineage"))
+
+todo <- map_lgl(fits$fit, is.null)
+if (any(todo)) {
+  fits$fit[todo] <- map2(fits$model[todo], fits$data[todo], fit_model)
+  qs_save(fits, fits_file)
+}
+
+# All fits should have a positive definite Hessian
+fits |>
+  mutate(pd_hessian = map_lgl(fit, \(f) f$sdr$pdHess)) |>
+  select(model, states, lineage, pd_hessian) |>
+  filter(!pd_hessian)
+```
+
+## Contrasts
+
+High vs Low IFN (averaged over Metab) and High vs Low Metab (averaged over
+IFN), on the link scale (log odds ratio for beta-binomial,
+log rate ratio for negative binomial models). Per-sample effects are the same
+contrasts from conditional predictions including the per-sample state random
+effects (other random effects at 0), i.e. shrunken per-sample estimates.
+
+P-values are FDR-adjusted within families.
+
+```{r contrasts}
+# emmeans contrast: High vs Low, ignoring Mid
+high_low.emmc <- function(levs, ...) {
+  data.frame("High - Low" = (levs == "High") - (levs == "Low"), check.names = FALSE)
+}
+
+contrast_factors <- list(
+  "IFN High vs Low" = "ifn",
+  "Metab High vs Low" = "metab"
+  # "IFN x Metab" = c("ifn", "metab")
+)
+
+has_sig <- \(fit) "signature" %in% all.vars(formula(fit))
+
+# Overall contrasts. part: "effect" per signature (or the outcome itself for
+# single-signature fits); for two-signature fits also "balance" (act minus
+# exh)
+overall_contrasts <- function(fit, data) {
+  two_sig <- has_sig(fit)
+  emm <- emmeans(fit, if (two_sig) ~ ifn * metab * signature else ~ ifn * metab, data = data)
+  res <- map(contrast_factors, \(f) {
+    hl <- rep("high_low", length(f))
+    parts <- if (two_sig) {
+      list(
+        balance = contrast(emmeans(emm, c(f, "signature")), interaction = c(hl, "pairwise")),
+        effect = contrast(emmeans(emm, f, by = "signature"), interaction = hl)
+      )
+    } else {
+      list(effect = contrast(emmeans(emm, f), interaction = hl))
+    }
+    suppressMessages(map(parts, \(x) as_tibble(summary(x, infer = TRUE)))) |>
+      list_rbind(names_to = "part")
+  }) |>
+    list_rbind(names_to = "contrast")
+  if (!"signature" %in% names(res)) res$signature <- NA
+  transmute(
+    res,
+    contrast, part, signature = as.character(signature),
+    estimate, lower = asymp.LCL, upper = asymp.UCL, p.value
+  )
+}
+
+# Per-sample IFN and Metab contrasts from conditional predictions on a
+# balanced sample x ifn x metab (x signature) grid. Cell and gene random
+# effects get a new level (0), gene_idx is held fixed and cancels. Offset
+# variables (only in fit$frame as e.g. "offset(log(neighbor_area))") are set
+# to 1; the offset is constant across the grid and cancels as well.
+sample_contrasts <- function(fit, part, signature) {
+  d <- fit$frame
+  state_vars <- intersect(c("ifn", "metab", "signature"), names(d))
+  grid <- expand_grid(
+    sample_id = unique(d$sample_id),
+    !!!map(d[state_vars], \(x) factor(levels(x), levels(x)))
+  )
+  re_vars <- unique(unlist(str_split(fit$modelInfo$grpVar, ":")))
+  for (v in setdiff(all.vars(formula(fit)[[3]]), c("sample_id", state_vars))) {
+    grid[[v]] <- if (v %in% re_vars) factor("new") else if (v %in% names(d)) d[[v]][[1]] else 1
+  }
+  grid$eta <- predict(fit, newdata = grid, re.form = NULL, allow.new.levels = TRUE, type = "link")
+  sig_w <- if (!"signature" %in% state_vars) {
+    1
+  } else if (part == "balance") {
+    sig <- as.character(grid$signature)
+    str_starts(sig, "act") - str_starts(sig, "exh")
+  } else {
+    as.numeric(grid$signature == signature)
+  }
+  map(contrast_factors[1:2], \(f) {
+    other <- setdiff(c("ifn", "metab"), f)
+    grid |>
+      mutate(w = sig_w * ((.data[[f]] == "High") - (.data[[f]] == "Low")) / nlevels(grid[[other]])) |>
+      summarize(estimate = sum(w * eta), .by = sample_id)
+  }) |>
+    list_rbind(names_to = "contrast")
+}
+
+panel_levels <- c("Neighbor density", "Act:Exh balance", unique(sig_labels))
+
+overall <- fits |>
+  mutate(res = map2(fit, data, overall_contrasts)) |>
+  select(model, states, lineage, res) |>
+  unnest(res) |>
+  mutate(
+    # Single-signature gene-level fits (MacDC) have no signature column
+    signature = if_else(
+      model == "gene" & part == "effect" & is.na(signature),
+      map_chr(lineage, \(l) lineage_sigs[[l]][1]),
+      signature
+    ),
+    panel = case_when(
+      model == "density" ~ "Neighbor density",
+      part == "balance" ~ "Act:Exh balance",
+      .default = sig_labels[signature]
+    ),
+    panel = factor(panel, levels = panel_levels),
+    lineage = factor(lineage, levels = lineages),
+    contrast = factor(contrast, levels = names(contrast_factors))
+  ) |>
+  mutate(p.adj = p.adjust(p.value, method = "BH"), .by = c(model, states, panel)) |>
+  arrange(model, states, panel, contrast, lineage)
+
+per_sample <- overall |>
+  filter(contrast %in% names(contrast_factors)[1:2]) |>
+  distinct(model, states, lineage, part, signature, panel) |>
+  mutate(lineage = as.character(lineage)) |>
+  power_inner_join(
+    select(fits, model, states, lineage, fit),
+    by = c("model", "states", "lineage")
+  ) |>
+  mutate(res = pmap(list(fit, part, signature), sample_contrasts)) |>
+  select(-fit) |>
+  unnest(res) |>
+  mutate(
+    lineage = factor(lineage, levels = lineages),
+    contrast = factor(contrast, levels = names(contrast_factors))
+  )
+
+write_csv(overall, file.path(out_dir, "contrasts_overall.csv"))
+write_csv(per_sample, file.path(out_dir, "contrasts_per_sample.csv"))
+
+overall |>
+  mutate(
+    across(c(estimate, lower, upper), \(x) round(exp(x), 2)),
+    across(c(p.value, p.adj), \(x) signif(x, 2))
+  ) |>
+  select(-part, -signature) |>
+  print(n = Inf)
+
+overall |>
+  filter(states == "count_z_resid_by_sample") |>
+  select(-states) |>
+  write_csv(file.path(out_dir, "contrasts_overall_resid.csv"))
+```
+
+## Figures
+
+Per-sample effects (grey) and overall effects with 95% CI (blue) as ratios on
+a log axis: odds ratio (OR, beta-binomial density) or rate ratio (RR,
+negative binomial gene-level model), labelled with the FDR-adjusted p-value
+(q). Main figure: neighbor density and Act:Exh balance. MacDC have only TIM-3,
+essentially an exhaustion marker, so their balance is shown as the inverted
+TIM-3 effect (1/RR, q of the TIM-3 test). Additional figure: the balance and
+the individual signatures from the gene-level model.
+
+```{r figures, fig.width=8, fig.height=4}
+# MacDC Act:Exh balance: inverted TIM-3 effect
+add_tim3_balance <- function(d) {
+  inv <- d |>
+    filter(model == "gene", panel == "TIM-3") |>
+    mutate(part = "balance", panel = factor("Act:Exh balance", levels = panel_levels)) |>
+    mutate(across(any_of(c("estimate", "lower", "upper")), \(x) -x))
+  if ("lower" %in% names(inv)) inv <- rename(inv, lower = upper, upper = lower)
+  bind_rows(d, inv)
+}
+
+effect_plot <- function(s, models, panels) {
+  sel <- \(d) add_tim3_balance(d) |>
+    filter(states == s, model %in% models, panel %in% panels, contrast %in% names(contrast_factors)[1:2]) |>
+    mutate(
+      lineage = factor(lineage, levels = rev(lineages)),
+      panel = fct_recode(droplevels(panel), "Act:Exh balance\n(MacDC: 1/TIM-3)" = "Act:Exh balance"),
+      contrast = droplevels(contrast),
+      # Per-panel x-axis label, shown as a bottom strip
+      xlab = paste(if_else(model == "density", "Log odds ratio", "Log rate ratio"), contrast, sep = "\n"),
+      xlab = fct_reorder(xlab, as.integer(panel) * 100 + as.integer(contrast))
+    )
+  ov <- sel(overall) |>
+    mutate(
+      ratio = case_when(
+        model == "density" ~ "OR",
+        part == "balance" & lineage == "MacDC" ~ "1/RR",
+        .default = "RR"
+      ),
+      label = paste0(
+        sprintf("%s %.2f\n", ratio, exp(estimate)),
+        scales::pvalue(p.adj, accuracy = 0.001, prefix = c("q < ", "q = ", "q > "))
+      )
+    )
+  ps <- sel(per_sample)
+  ggplot(mapping = aes(estimate, lineage)) +
+    geom_vline(xintercept = 0, linetype = "dashed", color = "grey40") +
+    geom_quasirandom(data = ps, orientation = "y", width = 0.2, size = 0.8, color = "grey50") +
+    geom_pointrange(
+      aes(xmin = lower, xmax = upper),
+      data = ov, color = "#4E9BD6", alpha = 0.6, size = 0.6, linewidth = 1
+    ) +
+    geom_text(
+      aes(label = label), data = ov, x = Inf, hjust = 1.05, size = 7 / ggplot2::.pt, lineheight = 0.8
+    ) +
+    # Positions on the log scale, labelled as ratios
+    scale_x_continuous(
+      # breaks = log_ratio_breaks, minor_breaks = NULL, labels = \(x) signif(exp(x), 2),
+      expand = expansion(mult = c(0.05, 0.2))
+    ) +
+    # Panel name on top, per-panel x-axis label (ratio and contrast) below
+    ggh4x::facet_wrap2(
+      vars(panel, xlab),
+      nrow = n_distinct(ov$contrast), dir = "v", scales = "free_x",
+      strip = ggh4x::strip_split(c("top", "bottom"))
+    ) +
+    labs(x = NULL, y = NULL) +
+    theme_bw(base_size = 9) +
+    theme(
+      strip.background = element_blank(),
+      strip.placement = "outside",
+      strip.text.x.top = element_text(size = 9, vjust = 0),
+      strip.text.x.bottom = element_text(size = 8, vjust = 1, hjust = .5)
+    )
+}
+
+figures <- tribble(
+  ~name, ~models, ~panels, ~title, ~width,
+  "main", c("density", "gene"), c("Neighbor density", "Act:Exh balance"), "Neighbor density and Act:Exh balance", 6,
+  "signatures", "gene", c("Act:Exh balance", "Act", "Exh", "TIM-3"), "Gene-level model, balance and individual signatures", 9
+) |>
+  cross_join(tibble(states = state_methods))
+
+pwalk(figures, \(name, models, panels, title, width, states) {
+  p <- effect_plot(states, models, panels) + labs(subtitle = states)
+  ggsave(file.path(out_dir, sprintf("effects_%s_%s.pdf", name, states)), p, width = width, height = 4)
+})
+```
