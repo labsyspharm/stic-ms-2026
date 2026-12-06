@@ -1,7 +1,7 @@
 # stic-ms-2026
 Gray Precancer Atlas v 2.0_KADER_Santagata Lab: important codes or new codes: 
 Step1_ ORION-FISH or CyCIF: using cycif.importer R package to integrate gate table, ROIs, and quantifications from each tissue imaging platform. Also contains the definition of cell types and states.
-CD8_subset_denominator_CD8_glmm: An example of calculating immune cell subset out of a particular type of immune cells compared to out of total cells. glmm stat test is incorporated. CD11c, CD4 subset can be calculated the same way with minor modifications of the name of immune populations. 
+CD8_subset_denominator_CD8_glmm `CD8_subset_denominator_CD8_glmm.R`: An example of calculating immune cell subset out of a particular type of immune cells compared to out of total cells. glmm stat test is incorporated. CD11c, CD4 subset can be calculated the same way with minor modifications of the name of immune populations. 
 
 Xenium pipeline from raw data are run in order: scripts are numbered. 
 `01_load_and_split.R` – load Xenium runs, split multi-specimen slides into samples
