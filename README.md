@@ -12,4 +12,4 @@ Xenium pipeline from raw data are run in order: scripts are numbered.
  `06_full_dataset_pca_umap.R` – PCA, Harmony, UMAP on the full dataset
  `11_histology_annotation_full.R` – assign lesion histology labels from annotation polygons
  This normalization was only used for clustering, PCA, UMAP. 
- Neighborhood and Immune scoring was followed by Seurat normalization and definition of any immune population was not dependent on the cluster labels.  
+ 
